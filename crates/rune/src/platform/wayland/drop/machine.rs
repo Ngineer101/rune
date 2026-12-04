@@ -75,7 +75,8 @@ pub(crate) enum SelectedAction {
     None,
     /// Concrete `copy` action.
     Copy,
-    /// Concrete `move` action (never requested by Rune's copy-only drop target).
+    /// Concrete `move` action (never requested by Rune's copy-only drop target, but selected
+    /// anyway by compositors that ignore `set_actions`; delivered as a copy, never finished).
     Move,
     /// Non-final `ask` action; calling `wl_data_offer.finish` while `Ask` is selected raises a
     /// fatal `invalid_finish` protocol error under `wl_data_offer` v3+.
@@ -266,8 +267,13 @@ pub(crate) enum Effect {
     EnqueueStep { surface: SurfaceId, token: WindowToken, step: FileStep },
 }
 
+/// Whether a drop reaches the app. Besides `Copy`, a `Move` is delivered too: Hyprland before
+/// its action negotiation fix (0.53 and earlier) ignores `set_actions` and selects `move`
+/// whenever the source offers it, so file-manager drops would otherwise never arrive. The app
+/// only reads the files, and [`should_finish`] still sends `finish` for `Copy` alone, so the
+/// source is never told a move happened and keeps its file.
 fn can_deliver_drop(version: u32, action: SelectedAction) -> bool {
-    version < 3 || action.allows_copy_finish()
+    version < 3 || action.allows_copy_finish() || action == SelectedAction::Move
 }
 
 fn should_finish(version: u32, action: SelectedAction) -> bool {
@@ -378,7 +384,7 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
                         effects.push(Effect::FinishOffer(offer));
                     }
                 } else {
-                    // Dismiss unnegotiated / Ask / Move drops on v3+ without finish() and clear hover.
+                    // Dismiss unnegotiated / Ask drops on v3+ without finish() and clear hover.
                     effects.push(Effect::EnqueueStep { surface, token, step: FileStep::Leave });
                 }
                 effects.push(Effect::DestroyOffer(offer));

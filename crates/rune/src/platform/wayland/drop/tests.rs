@@ -192,13 +192,14 @@ fn protocol_version_and_action_matrix_table() {
         (3, None, None, false, false),
         (3, Some(SelectedAction::None), None, false, false),
         (3, Some(SelectedAction::Copy), None, true, true),
-        (3, Some(SelectedAction::Move), None, false, false),
+        // Hyprland <= 0.53 selects Move regardless of set_actions: delivered, never finished.
+        (3, Some(SelectedAction::Move), None, true, false),
         (3, Some(SelectedAction::Ask), None, false, false),
         (4, Some(SelectedAction::Copy), None, true, true),
         (4, Some(SelectedAction::Ask), None, false, false),
         // Action changes between last motion and drop:
         (3, Some(SelectedAction::Copy), Some(SelectedAction::Ask), false, false),
-        (3, Some(SelectedAction::Copy), Some(SelectedAction::Move), false, false),
+        (3, Some(SelectedAction::Copy), Some(SelectedAction::Move), true, false),
         (3, Some(SelectedAction::Copy), Some(SelectedAction::None), false, false),
         (3, Some(SelectedAction::Ask), Some(SelectedAction::Copy), true, true),
         (3, Some(SelectedAction::None), Some(SelectedAction::Copy), true, true),
@@ -990,4 +991,50 @@ mod unix_pipe_tests {
         cancel.cancel();
         assert!(join_bounded(handle, &done, THREAD_JOIN_BOUND), "cancelled worker must join within bound");
     }
+}
+
+#[test]
+fn hyprland_move_action_still_delivers_the_drop_without_finishing() {
+    // Hyprland <= 0.53 answers `set_actions(copy, copy)` with `action(move)` when the source (a
+    // file manager) offers copy|move. The drop must still reach the app, and `finish` must not be
+    // sent: finishing a move tells the source its file was moved away.
+    let mv = SelectedAction::from_wayland_mask(DND_ACTION_MOVE);
+
+    // Hovering (enter read done) -> Drop delivers.
+    let mut seq = Seq::default();
+    let mut state = State::Idle;
+    let _ = step_vec(&mut seq, &mut state, Event::Enter {
+        serial: 1, surface: 10, target: Some(1), x: 1.0, y: 2.0, offer: Some(uri_offer(61, 3)),
+    });
+    let _ = step_vec(&mut seq, &mut state, Event::OfferAction { offer: 61, action: mv });
+    let _ = step_vec(&mut seq, &mut state, Event::ReadComplete {
+        attempt: Attempt(1), outcome: ReadOutcome::Bytes(b"file:///home/u/data.csv\r\n".to_vec()),
+    });
+    assert_eq!(step_vec(&mut seq, &mut state, Event::Drop), vec![
+        Effect::EnqueueStep {
+            surface: 10, token: 1, step: FileStep::Drop(vec![PathBuf::from("/home/u/data.csv")], Some((1.0, 2.0))),
+        },
+        Effect::DestroyOffer(61),
+        Effect::Flush,
+    ]);
+    assert_eq!(state, State::Idle);
+
+    // Fetching -> Drop waits for the read, then delivers.
+    let _ = step_vec(&mut seq, &mut state, Event::Enter {
+        serial: 2, surface: 10, target: Some(1), x: 3.0, y: 4.0, offer: Some(uri_offer(62, 3)),
+    });
+    let _ = step_vec(&mut seq, &mut state, Event::OfferAction { offer: 62, action: mv });
+    let attempt = seq.current();
+    assert!(step_vec(&mut seq, &mut state, Event::Drop).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::Leave).is_empty());
+    assert_eq!(step_vec(&mut seq, &mut state, Event::ReadComplete {
+        attempt, outcome: ReadOutcome::Bytes(b"file:///home/u/data.csv\n".to_vec()),
+    }), vec![
+        Effect::EnqueueStep {
+            surface: 10, token: 1, step: FileStep::Drop(vec![PathBuf::from("/home/u/data.csv")], Some((3.0, 4.0))),
+        },
+        Effect::DestroyOffer(62),
+        Effect::Flush,
+    ]);
+    assert_eq!(state, State::Idle);
 }
